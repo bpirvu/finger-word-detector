@@ -26,11 +26,42 @@ class Word:
         return (cx, cy)
 
 
+def bbox_bounds(bbox: list[list[float]]) -> tuple[float, float, float, float]:
+    """Return (x_min, y_min, x_max, y_max) for a word bbox."""
+    xs = [p[0] for p in bbox]
+    ys = [p[1] for p in bbox]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def point_to_interval_distance(value: float, low: float, high: float) -> float:
+    """Distance from a scalar point to a closed interval."""
+    return max(low - value, 0.0, value - high)
+
+
 def detect_fingertip(image: np.ndarray) -> tuple[int, int] | None:
-    """Detect index fingertip using MediaPipe Tasks Hand Landmarker.
+    """Detect index fingertip using MediaPipe first, then a contour fallback.
 
     Returns (x, y) pixel coordinates or None if no hand found.
     """
+    fingertip, _ = detect_fingertip_with_method(image)
+    return fingertip
+
+
+def detect_fingertip_with_method(image: np.ndarray) -> tuple[tuple[int, int] | None, str]:
+    """Detect a fingertip and report which detector succeeded."""
+    fingertip = _detect_fingertip_with_mediapipe(image)
+    if fingertip is not None:
+        return fingertip, "mediapipe"
+
+    fingertip = _detect_fingertip_with_skin_contour(image)
+    if fingertip is not None:
+        return fingertip, "skin-contour"
+
+    return None, "none"
+
+
+def _detect_fingertip_with_mediapipe(image: np.ndarray) -> tuple[int, int] | None:
+    """Detect index fingertip using MediaPipe Tasks Hand Landmarker."""
     import mediapipe as mp
     from mediapipe.tasks.python.core.base_options import BaseOptions
     from mediapipe.tasks.python.vision import HandLandmarker, HandLandmarkerOptions
@@ -75,6 +106,91 @@ def detect_fingertip(image: np.ndarray) -> tuple[int, int] | None:
         tip = hand[HandLandmark.INDEX_FINGER_TIP]
 
         return (int(tip.x * w), int(tip.y * h))
+
+
+def _detect_fingertip_with_skin_contour(image: np.ndarray) -> tuple[int, int] | None:
+    """Fallback fingertip detector for partial hands entering from the frame edge.
+
+    This is intentionally simple: isolate the largest skin-colored contour,
+    estimate where it enters the frame, and pick the hull point farthest from
+    that anchor as the fingertip candidate.
+    """
+    height, width = image.shape[:2]
+    if height == 0 or width == 0:
+        return None
+
+    max_dim = 1024
+    scale = min(1.0, max_dim / max(height, width))
+    if scale < 1.0:
+        small = cv2.resize(image, (int(width * scale), int(height * scale)))
+    else:
+        small = image.copy()
+
+    ycrcb = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
+    mask = cv2.inRange(
+        ycrcb,
+        np.array([0, 135, 85], dtype=np.uint8),
+        np.array([255, 180, 135], dtype=np.uint8),
+    )
+    mask = cv2.GaussianBlur(mask, (5, 5), 0)
+    _, mask = cv2.threshold(mask, 127, 255, cv2.THRESH_BINARY)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), dtype=np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), dtype=np.uint8))
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_area = small.shape[0] * small.shape[1] * 0.01
+    contours = [c for c in contours if cv2.contourArea(c) >= min_area]
+    if not contours:
+        return None
+
+    margin = max(10, int(round(0.05 * max(small.shape[:2]))))
+
+    def edge_points(points: np.ndarray) -> dict[str, np.ndarray]:
+        return {
+            "left": points[points[:, 0] <= margin],
+            "right": points[points[:, 0] >= small.shape[1] - 1 - margin],
+            "top": points[points[:, 1] <= margin],
+            "bottom": points[points[:, 1] >= small.shape[0] - 1 - margin],
+        }
+
+    best_contour: np.ndarray | None = None
+    best_anchor_points: np.ndarray | None = None
+    best_score = -1.0
+
+    for contour in contours:
+        points = contour[:, 0, :].astype(np.float32)
+        by_edge = edge_points(points)
+        edge_name, anchor_points = max(by_edge.items(), key=lambda item: len(item[1]))
+        area = cv2.contourArea(contour)
+
+        # Prefer large contours that plausibly enter from the frame boundary.
+        score = float(area)
+        if len(anchor_points) >= 8:
+            score *= 1.5
+        elif edge_name == "bottom":
+            score *= 1.1
+
+        if score > best_score:
+            best_score = score
+            best_contour = contour
+            best_anchor_points = anchor_points
+
+    if best_contour is None:
+        return None
+
+    points = best_contour[:, 0, :].astype(np.float32)
+    anchor_points = best_anchor_points if best_anchor_points is not None else np.empty((0, 2), dtype=np.float32)
+    if len(anchor_points) < 8:
+        anchor_points = points[points[:, 1] >= small.shape[0] * 0.75]
+    if len(anchor_points) == 0:
+        anchor_points = points
+
+    anchor = anchor_points.mean(axis=0)
+    hull = cv2.convexHull(best_contour)[:, 0, :].astype(np.float32)
+    distances = np.linalg.norm(hull - anchor, axis=1)
+    tip = hull[np.argmax(distances)]
+
+    return (int(tip[0] / scale), int(tip[1] / scale))
 
 
 def detect_words(image: np.ndarray, languages: list[str]) -> list[Word]:
@@ -133,23 +249,58 @@ def point_to_bbox_distance(point: tuple[float, float], bbox: list[list[float]]) 
     Returns 0 if the point is inside the bounding box.
     """
     x, y = point
-    xs = [p[0] for p in bbox]
-    ys = [p[1] for p in bbox]
-    x_min, x_max = min(xs), max(xs)
-    y_min, y_max = min(ys), max(ys)
-
-    dx = max(x_min - x, 0.0, x - x_max)
-    dy = max(y_min - y, 0.0, y - y_max)
+    x_min, y_min, x_max, y_max = bbox_bounds(bbox)
+    dx = point_to_interval_distance(x, x_min, x_max)
+    dy = point_to_interval_distance(y, y_min, y_max)
     return math.hypot(dx, dy)
 
 
-def find_nearest_words(
+def _selection_window(words: list[Word]) -> tuple[float, float, float]:
+    """Estimate a local text window for north-of-fingertip matching."""
+    heights = []
+    for word in words:
+        _, y_min, _, y_max = bbox_bounds(word.bbox)
+        heights.append(max(1.0, y_max - y_min))
+
+    median_height = float(np.median(heights)) if heights else 24.0
+    corridor = max(40.0, 2.5 * median_height)
+    north_band = max(30.0, 3.0 * median_height)
+    touch_tolerance = max(2.0, 0.12 * median_height)
+    return corridor, north_band, touch_tolerance
+
+
+def find_pointed_words(
     fingertip: tuple[int, int], words: list[Word], top_n: int = 3
 ) -> list[tuple[Word, float]]:
-    """Return the top_n nearest words sorted by distance (ascending)."""
-    scored = [(w, point_to_bbox_distance(fingertip, w.bbox)) for w in words]
-    scored.sort(key=lambda x: x[1])
-    return scored[:top_n]
+    """Return the top_n candidate words, preferring text just north of the finger.
+
+    The primary match window is a narrow vertical corridor above the fingertip.
+    If no plausible word falls in that window, fall back to pure nearest-box
+    distance so off-angle photos still return something sensible.
+    """
+    x, y = fingertip
+    corridor, north_band, touch_tolerance = _selection_window(words)
+
+    scored: list[tuple[tuple[float, ...], Word, float]] = []
+
+    for word in words:
+        x_min, y_min, x_max, y_max = bbox_bounds(word.bbox)
+        dx = point_to_interval_distance(x, x_min, x_max)
+        distance = point_to_bbox_distance(fingertip, word.bbox)
+        north_gap = max(y - y_max, 0.0)
+        vertical_overlap = y_min - touch_tolerance <= y <= y_max + touch_tolerance
+
+        if dx <= corridor and y_max <= y + touch_tolerance and north_gap <= north_band:
+            key = (0.0, dx, north_gap, distance, -word.confidence)
+        elif dx <= corridor and vertical_overlap:
+            key = (1.0, dx, distance, north_gap, -word.confidence)
+        else:
+            key = (2.0, distance, dx, north_gap, -word.confidence)
+
+        scored.append((key, word, distance))
+
+    scored.sort(key=lambda item: item[0])
+    return [(word, distance) for _, word, distance in scored[:top_n]]
 
 
 def annotate_image(
@@ -215,7 +366,7 @@ def run(
     # --- Step 1: Fingertip detection ---
     print("Detecting hand...", end=" ", flush=True)
     try:
-        fingertip = detect_fingertip(image)
+        fingertip, fingertip_method = detect_fingertip_with_method(image)
     except Exception as exc:
         print("FAILED")
         print(f"Error: hand detection failed: {exc}", file=sys.stderr)
@@ -224,7 +375,10 @@ def run(
         print("FAILED")
         print("Error: no hand/finger detected in image.", file=sys.stderr)
         return 1
-    print(f"fingertip at ({fingertip[0]}, {fingertip[1]})")
+    if fingertip_method == "mediapipe":
+        print(f"fingertip at ({fingertip[0]}, {fingertip[1]})")
+    else:
+        print(f"fingertip at ({fingertip[0]}, {fingertip[1]}) via {fingertip_method} fallback")
 
     # --- Step 2: OCR ---
     print(f"Running OCR (languages: {', '.join(languages)})...", end=" ", flush=True)
@@ -235,17 +389,17 @@ def run(
         print("Error: no text detected in image.", file=sys.stderr)
         return 1
 
-    # --- Step 3: Find nearest word ---
-    ranked = find_nearest_words(fingertip, words, top_n=top_n)
+    # --- Step 3: Find pointed word ---
+    ranked = find_pointed_words(fingertip, words, top_n=top_n)
     selected, dist = ranked[0]
 
     print()
-    print(f"  >>> Pointed word: \"{selected.text}\"  (distance: {dist:.1f}px)")
+    print(f"  >>> Pointed word: \"{selected.text}\"  (box distance: {dist:.1f}px)")
     if len(ranked) > 1:
         print()
         print("  Runner-up candidates:")
         for word, d in ranked[1:]:
-            print(f"    - \"{word.text}\" ({d:.1f}px)")
+            print(f"    - \"{word.text}\" (box distance: {d:.1f}px)")
 
     # --- Step 4: Debug image ---
     if debug:
