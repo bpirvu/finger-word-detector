@@ -1,6 +1,13 @@
+import io
+import json
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 
-from finger_word_detector import Word, find_pointed_words
+import numpy as np
+
+from finger_word_detector import Word, find_pointed_words, run
 
 
 def bbox(x_min: float, y_min: float, x_max: float, y_max: float) -> list[list[float]]:
@@ -46,6 +53,59 @@ class WordSelectionTests(unittest.TestCase):
         ranked = find_pointed_words(fingertip, words, top_n=2)
 
         self.assertEqual(ranked[0][0].text, "Right")
+
+    def test_run_writes_json_word_list_to_sibling_file(self):
+        words = [
+            Word("Answer", bbox(45, 20, 95, 50), 0.98),
+            Word("Lily", bbox(48, 52, 90, 85), 0.95),
+        ]
+        image = np.zeros((120, 100, 3), dtype=np.uint8)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            image_path = f"{tmpdir}/sample.jpg"
+            with open(image_path, "wb") as fh:
+                fh.write(b"fake-image")
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                patch("finger_word_detector.cv2.imread", return_value=image),
+                patch("finger_word_detector.detect_fingertip_with_method", return_value=((60, 60), "mediapipe")),
+                patch("finger_word_detector.detect_words", return_value=words),
+                patch("finger_word_detector.annotate_image", return_value=image),
+                patch("finger_word_detector.cv2.imwrite", return_value=True),
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                code = run(
+                    image_path=image_path,
+                    languages=["en"],
+                    debug=True,
+                    top_n=2,
+                    json_output=True,
+                )
+
+            self.assertEqual(code, 0)
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertEqual(stdout.getvalue(), "")
+
+            json_path = f"{tmpdir}/sample.json"
+            with open(json_path, encoding="utf-8") as fh:
+                payload = json.load(fh)
+            self.assertEqual(payload, ["Answer", "Lily"])
+
+    def test_run_keeps_errors_on_stderr_in_json_mode(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = run(
+                image_path="/tmp/does-not-exist-finger-word-detector.jpg",
+                languages=["en"],
+                json_output=True,
+            )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("Error: file not found:", stderr.getvalue())
 
 
 if __name__ == "__main__":

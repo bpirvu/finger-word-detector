@@ -32,6 +32,9 @@ uv run detect-word photo.jpg --languages en de
 
 # Show top 5 candidates instead of default 3
 uv run detect-word photo.jpg --top-n 5
+
+# Write a JSON array of candidate words to photo.json, best match first
+uv run detect-word photo.jpg --json
 ```
 
 ### Example output
@@ -47,6 +50,14 @@ Running OCR (languages: en)... found 47 word(s)
     - "the" (box distance: 45.1px)
     - "uses" (box distance: 62.8px)
 ```
+
+### JSON output
+
+```json
+["algorithm", "the", "uses"]
+```
+
+With `photo.jpg`, the JSON output is written to `photo.json` in the same directory.
 
 ## Tips for best results
 

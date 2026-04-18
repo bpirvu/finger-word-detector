@@ -10,6 +10,7 @@ from importlib import resources
 from pathlib import Path
 
 import cv2
+import json
 import numpy as np
 
 
@@ -343,12 +344,18 @@ def annotate_image(
     return vis
 
 
+def write_json_file(path: Path, payload: object) -> None:
+    """Write a single JSON document to a local file."""
+    path.write_text(json.dumps(payload, ensure_ascii=True) + "\n", encoding="utf-8")
+
+
 def run(
     image_path: str,
     languages: list[str],
     debug: bool = False,
     debug_output: str | None = None,
     top_n: int = 3,
+    json_output: bool = False,
 ) -> int:
     """Core pipeline. Returns 0 on success, 1 on failure."""
     path = Path(image_path)
@@ -361,29 +368,36 @@ def run(
         print(f"Error: could not read image: {path}", file=sys.stderr)
         return 1
 
-    print(f"Image: {path.name} ({image.shape[1]}x{image.shape[0]})")
+    if not json_output:
+        print(f"Image: {path.name} ({image.shape[1]}x{image.shape[0]})")
 
     # --- Step 1: Fingertip detection ---
-    print("Detecting hand...", end=" ", flush=True)
+    if not json_output:
+        print("Detecting hand...", end=" ", flush=True)
     try:
         fingertip, fingertip_method = detect_fingertip_with_method(image)
     except Exception as exc:
-        print("FAILED")
+        if not json_output:
+            print("FAILED")
         print(f"Error: hand detection failed: {exc}", file=sys.stderr)
         return 1
     if fingertip is None:
-        print("FAILED")
+        if not json_output:
+            print("FAILED")
         print("Error: no hand/finger detected in image.", file=sys.stderr)
         return 1
-    if fingertip_method == "mediapipe":
-        print(f"fingertip at ({fingertip[0]}, {fingertip[1]})")
-    else:
-        print(f"fingertip at ({fingertip[0]}, {fingertip[1]}) via {fingertip_method} fallback")
+    if not json_output:
+        if fingertip_method == "mediapipe":
+            print(f"fingertip at ({fingertip[0]}, {fingertip[1]})")
+        else:
+            print(f"fingertip at ({fingertip[0]}, {fingertip[1]}) via {fingertip_method} fallback")
 
     # --- Step 2: OCR ---
-    print(f"Running OCR (languages: {', '.join(languages)})...", end=" ", flush=True)
+    if not json_output:
+        print(f"Running OCR (languages: {', '.join(languages)})...", end=" ", flush=True)
     words = detect_words(image, languages)
-    print(f"found {len(words)} word(s)")
+    if not json_output:
+        print(f"found {len(words)} word(s)")
 
     if not words:
         print("Error: no text detected in image.", file=sys.stderr)
@@ -393,20 +407,32 @@ def run(
     ranked = find_pointed_words(fingertip, words, top_n=top_n)
     selected, dist = ranked[0]
 
-    print()
-    print(f"  >>> Pointed word: \"{selected.text}\"  (box distance: {dist:.1f}px)")
-    if len(ranked) > 1:
+    if not json_output:
         print()
-        print("  Runner-up candidates:")
-        for word, d in ranked[1:]:
-            print(f"    - \"{word.text}\" (box distance: {d:.1f}px)")
+        print(f"  >>> Pointed word: \"{selected.text}\"  (box distance: {dist:.1f}px)")
+        if len(ranked) > 1:
+            print()
+            print("  Runner-up candidates:")
+            for word, d in ranked[1:]:
+                print(f"    - \"{word.text}\" (box distance: {d:.1f}px)")
 
     # --- Step 4: Debug image ---
     if debug:
         out_path = debug_output or str(path.with_stem(path.stem + "_debug"))
         vis = annotate_image(image, fingertip, words, selected)
-        cv2.imwrite(out_path, vis)
-        print(f"\n  Debug image saved: {out_path}")
+        if not cv2.imwrite(out_path, vis):
+            print(f"Error: could not write debug image: {out_path}", file=sys.stderr)
+            return 1
+        if not json_output:
+            print(f"\n  Debug image saved: {out_path}")
+
+    if json_output:
+        json_path = path.with_suffix(".json")
+        try:
+            write_json_file(json_path, [word.text for word, _ in ranked])
+        except OSError as exc:
+            print(f"Error: could not write json output: {json_path} ({exc})", file=sys.stderr)
+            return 1
 
     return 0
 
@@ -439,6 +465,11 @@ def main():
         default=3,
         help="Number of nearest-word candidates to show (default: 3)",
     )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Write a JSON array of candidate words to <image>.json, best match first",
+    )
     args = parser.parse_args()
 
     sys.exit(run(
@@ -447,6 +478,7 @@ def main():
         debug=args.debug,
         debug_output=args.output,
         top_n=args.top_n,
+        json_output=args.json,
     ))
 
 
