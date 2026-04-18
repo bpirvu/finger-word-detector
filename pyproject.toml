@@ -1,0 +1,18 @@
+[project]
+name = "finger-word-detector"
+version = "0.1.0"
+description = "Detect which word a finger is pointing to in an image"
+requires-python = ">=3.10"
+dependencies = [
+    "opencv-python>=4.8",
+    "mediapipe>=0.10.33,<0.11",
+    "easyocr>=1.7",
+    "numpy>=1.24",
+]
+
+[project.scripts]
+detect-word = "finger_word_detector:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
