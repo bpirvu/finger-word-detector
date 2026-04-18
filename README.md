@@ -2,7 +2,7 @@
 
 Detect which word a finger is pointing to in a photo of text.
 
-**How it works:** MediaPipe Tasks Hand Landmarker detects the index fingertip coordinates → EasyOCR extracts word-level bounding boxes → nearest-word lookup by point-to-bbox distance. No LLM involved — fully deterministic spatial matching.
+**How it works:** MediaPipe Tasks Hand Landmarker detects the index fingertip coordinates, with a skin-contour fallback for partial pointing fingers → EasyOCR extracts word-level bounding boxes → a north-biased matcher prefers words in a narrow column just above the fingertip, then falls back to nearest-box distance when no such candidate exists. No LLM involved — fully deterministic spatial matching.
 
 ## Setup
 
@@ -41,11 +41,11 @@ Image: photo.jpg (3024x4032)
 Detecting hand... fingertip at (1482, 2105)
 Running OCR (languages: en)... found 47 word(s)
 
-  >>> Pointed word: "algorithm"  (distance: 12.3px)
+  >>> Pointed word: "algorithm"  (box distance: 12.3px)
 
   Runner-up candidates:
-    - "the" (45.1px)
-    - "uses" (62.8px)
+    - "the" (box distance: 45.1px)
+    - "uses" (box distance: 62.8px)
 ```
 
 ## Tips for best results
@@ -53,7 +53,7 @@ Running OCR (languages: en)... found 47 word(s)
 - **Shoot straight-on.** Perspective-skewed pages hurt OCR accuracy. If you can't reshoot, consider adding a preprocessing step with `cv2.getPerspectiveTransform`.
 - **Good lighting.** Shadows and uneven lighting degrade OCR. Flash is fine.
 - **Point clearly.** Extend your index finger; keep other fingers curled. MediaPipe needs to see the full hand to locate the fingertip.
-- **Don't cover the word.** Point *next to* or *just above* the target word rather than directly on top of it — your finger occludes the text and OCR can't read what it can't see.
+- **Don't cover the word.** Point *next to* or *just below* the target word rather than directly on top of it — the matcher prefers text north of the fingertip, and OCR can't read text your finger fully occludes.
 
 ## Supported languages
 
@@ -75,6 +75,7 @@ Full list: https://www.jaided.ai/easyocr/
 ## How it works (detail)
 
 1. **MediaPipe Tasks Hand Landmarker** → 21 hand landmarks → landmark #8 = index fingertip → pixel (x, y)
-2. **EasyOCR** → text regions with 4-corner bounding boxes; multi-word regions are split proportionally by character count
-3. **Point-to-AABB distance** → for each word box, compute Euclidean distance from fingertip to nearest box edge (0 if inside) → pick minimum
-4. **Debug overlay** (optional) → annotated image with all boxes, fingertip marker, and highlighted selection
+2. **Contour fallback** → if MediaPipe misses a partial hand, isolate the largest skin-colored contour and pick the hull point farthest from the frame-edge anchor
+3. **EasyOCR** → text regions with 4-corner bounding boxes; multi-word regions are split proportionally by character count
+4. **North-biased word matching** → prefer words in a narrow corridor above the fingertip; if no plausible candidate exists there, fall back to Euclidean point-to-box distance
+5. **Debug overlay** (optional) → annotated image with all boxes, fingertip marker, and highlighted selection
